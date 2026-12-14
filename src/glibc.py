@@ -4,6 +4,7 @@ import build_variant
 import fs_utils
 import os
 import shutil
+import src
 import subprocess
 from functools import partial
 
@@ -48,13 +49,40 @@ env['CXX'] = 'g++'
 
 LIBC_A = build.PREFIX / 'lib' / 'libc.a'
 LIBSTDCXX_A = build.PREFIX / 'lib' / 'libstdc++.a'
+GCC_INSTALL_DIR = build.PREFIX / 'lib' / 'gcc' / TRIPLE / GCC_STUB.removeprefix('gcc-').split('.')[0]
+LD_SO = build.PREFIX / 'lib' / 'ld-linux-x86-64.so.2'
+
+# Third-party libraries get linked into our binary, so build them with our libc & libstdc++.
+# Their tools (llvm-tblgen, llvm-config) run during the build, so they need our loader too.
+#
+# Our libc headers must come after libstdc++'s (which #include_next them). --gcc-install-dir
+# already puts them there (via PREFIX/TRIPLE), so don't add PREFIX/include as -isystem - clang
+# would keep that earlier copy. Imported targets (e.g. ZLIB::ZLIB) add it as -I, which clang drops.
+for name in ['zlib', 'zstd', 'fmt', 'llvm']:
+  ext = src.load_extension(name).hook
+  ext.ConfigureDependsOn(LIBC_A, LIBSTDCXX_A)
+  cflags = f'--gcc-install-dir={GCC_INSTALL_DIR}'
+  ldflags = f'--gcc-install-dir={GCC_INSTALL_DIR} -L{build.PREFIX}/lib'
+  ext.ConfigureOptions(
+    CMAKE_C_FLAGS=cflags,
+    CMAKE_CXX_FLAGS=cflags,
+    CMAKE_NO_SYSTEM_FROM_IMPORTED='ON',
+    CMAKE_EXE_LINKER_FLAGS=f'{ldflags} -Wl,--dynamic-linker={LD_SO}',
+    CMAKE_SHARED_LINKER_FLAGS=ldflags,
+    CMAKE_INSTALL_RPATH=f'{build.PREFIX}/lib',
+    CMAKE_BUILD_WITH_INSTALL_RPATH='ON')
+
+# build.py only adds --gcc-install-dir if our GCC already exists when run.py starts.
+if f'--gcc-install-dir={GCC_INSTALL_DIR}' not in build.compile_args:
+  build.compile_args.append(f'--gcc-install-dir={GCC_INSTALL_DIR}')
+  build.link_args.append(f'--gcc-install-dir={GCC_INSTALL_DIR}')
 
 
 def hook_final(srcs, objs, bins, recipe):
-  '''Make all link steps depend on the locally-built libc and libstdc++.'''
+  '''Make all compile & link steps depend on the locally-built libc and libstdc++.'''
   lib_paths = {str(LIBC_A), str(LIBSTDCXX_A)}
   for step in recipe.steps:
-    if step.desc.startswith('Linking '):
+    if step.desc.startswith(('Compiling ', 'Linking ')):
       step.inputs.update(lib_paths)
 
 
@@ -103,6 +131,8 @@ def hook_recipe(recipe):
     CFLAGS.remove('-O0')
     CFLAGS += ['-O1']
 
+  # libtool reads -static as "build only non-PIC objects", which breaks libstdc++.so.
+  GCC_CXXFLAGS = ' '.join(f for f in CFLAGS if f != '-static').replace('-I ', '-I')
   CFLAGS = ' '.join(CFLAGS).replace('-I ', '-I')
 
 
@@ -175,7 +205,7 @@ def hook_recipe(recipe):
         '--enable-threads=posix',
         '--enable-shared',
         '--enable-__cxa_atexit',
-        f'--enable-cxx-flags={CFLAGS}',
+        f'--enable-cxx-flags={GCC_CXXFLAGS}',
         '--disable-bootstrap',
         '--disable-cet',
         '--disable-default-pie',
@@ -205,7 +235,9 @@ def hook_recipe(recipe):
     if not (prefix / TRIPLE).exists():
       os.symlink(f'{prefix}', f'{prefix}/{TRIPLE}')
 
-    return make.Popen([(GCC_ROOT / 'configure').absolute(), '--prefix', prefix] + GCC_CONFIGURE_OPTS, env=env, cwd=gcc_objdir)
+    # GCC 16+ defaults to C++20, which GCC 13's sources (libcody) don't compile with.
+    gcc_env = env | {'CXX': 'g++ -std=gnu++17'}
+    return make.Popen([(GCC_ROOT / 'configure').absolute(), '--prefix', prefix] + GCC_CONFIGURE_OPTS, env=gcc_env, cwd=gcc_objdir)
 
   recipe.add_step(
       configure_gcc,
