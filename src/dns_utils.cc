@@ -93,13 +93,14 @@ encode_segment:
 
 pair<Str, Size> LoadDomainName(const char *dns_message_base,
                                Size dns_message_len, Size offset) {
+  const U8 *bytes = (const U8 *)dns_message_base;
   Size start_offset = offset;
   Str domain_name;
   while (true) {
     if (offset >= dns_message_len) {
       return make_pair("", 0);
     }
-    char n = dns_message_base[offset++];
+    U8 n = bytes[offset++];
     if (n == 0) {
       return make_pair(domain_name, offset - start_offset);
     }
@@ -107,7 +108,7 @@ pair<Str, Size> LoadDomainName(const char *dns_message_base,
       if (offset >= dns_message_len) {
         return make_pair("", 0);
       }
-      U16 new_offset = ((n & 0b0011'1111) << 8) | dns_message_base[offset++];
+      U16 new_offset = ((n & 0b0011'1111) << 8) | bytes[offset++];
       if (new_offset >=
           start_offset) { // disallow forward jumps to avoid infinite loops
         return make_pair("", 0);
@@ -123,13 +124,16 @@ pair<Str, Size> LoadDomainName(const char *dns_message_base,
       domain_name += suffix;
       return make_pair(domain_name, offset - start_offset);
     }
+    if (n & 0b1100'0000) { // reserved label types; max label length is 63
+      return make_pair("", 0);
+    }
     if (offset + n > dns_message_len) {
       return make_pair("", 0);
     }
     if (!domain_name.empty()) {
       domain_name += '.';
     }
-    domain_name.append((char *)dns_message_base + offset, n);
+    domain_name.append(dns_message_base + offset, n);
     offset += n;
   }
 }
